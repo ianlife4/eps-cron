@@ -117,7 +117,7 @@
    "periodic": false,
    "managed": false,
    "suspended": false,
-   "freq": "010"
+   "freq": ""
   },
   "3625": {
    "name": "西勝",
@@ -273,6 +273,6 @@
    "freq": ""
   }
  },
- "fetched_at": "2026-12-03T12:19:04",
- "date": "2026-12-03"
+ "fetched_at": "2026-12-04T12:12:10",
+ "date": "2026-12-04"
 }

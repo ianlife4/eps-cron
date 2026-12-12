@@ -389,6 +389,9 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
     print(f'  產出: {excel_path} (當期: {q_label})')
 
     # 7. 發 Telegram — 有新季報公告 或 有自結資料 就推 (自結不靠季報觸發)
+    #    每一則 send_* 各自 try/except: 一則失敗只記 log, 後面照推 (不再因第一則失敗整包沒送)
+    tm_pushed = False   # 交易方法異動文字是否推送成功 → 決定狀態檔能不能存
+    tg_failed = []      # 推送失敗的項目 (log 用)
     if no_tg:
         print('[6] --no-tg, 跳過 Telegram')
     elif stats['new_count'] > 0 or force_all or self_reported or tm_alerts:
@@ -411,9 +414,14 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
         # 7-0. 有新季報才推 EPS 摘要 + 今日新公告 / 贏全年 PNG
         if new_only or force_all:
             winners = [r for r in new_only if (r.get('score') or 0) >= 8]
-            msg = format_daily_summary(today_str, new_only[:30], winners)
-            send_message(token, chat_id, msg)
-            time.sleep(1)
+            try:
+                msg = format_daily_summary(today_str, new_only[:30], winners)
+                send_message(token, chat_id, msg)
+                time.sleep(1)
+                print('  ✓ EPS 摘要文字推送')
+            except Exception as e:
+                tg_failed.append('EPS 摘要文字')
+                print(f'  ⚠️ EPS 摘要文字推送失敗 (略過, 繼續推 PNG/Excel): {e}')
 
             # 7a. PNG 表格預覽 (固定 30 筆, 日期 desc 排序)
             try:
@@ -433,6 +441,7 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
                 time.sleep(1)
                 print(f'  ✓ PNG 推送: {png_path.name}')
             except Exception as e:
+                tg_failed.append('今日新公告 PNG')
                 print(f'  ⚠️ PNG 渲染/推送失敗 (略過, 不影響 Excel 推送): {e}')
 
             # 7b. 已贏全年確認 (評分降冪) PNG
@@ -460,6 +469,7 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
                     time.sleep(1)
                     print(f'  ✓ 贏全年 PNG 推送: {won_png.name}')
                 except Exception as e:
+                    tg_failed.append('贏全年 PNG')
                     print(f'  ⚠️ 贏全年 PNG 失敗 (略過): {e}')
         else:
             print('  (今日無新季報公告, 略過 EPS 摘要/PNG)')
@@ -472,6 +482,7 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
                 time.sleep(1)
                 print(f'  ✓ 自結速報文字推送: {len(self_reported)} 檔')
             except Exception as e:
+                tg_failed.append('自結摘要文字')
                 print(f'  ⚠️ 自結摘要文字推送失敗 (略過): {e}')
             try:
                 sr_png = REPORTS_DIR / f'eps_self_reported_{today_str}.png'
@@ -485,19 +496,26 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
                 time.sleep(1)
                 print(f'  ✓ 自結速報 PNG 推送: {sr_png.name}')
             except Exception as e:
+                tg_failed.append('自結 PNG')
                 print(f'  ⚠️ 自結 PNG 渲染/推送失敗 (略過, 不影響文字+Excel): {e}')
 
         # 7c2. 全額交割/交易方法異動 — 有新事件才推: 文字摘要 + PNG (變更紅/恢復綠)
+        #      文字推送成功 (tm_pushed) 才存狀態檔; 失敗 → 不存, 下一輪當新事件重推
         if tm_alerts:
-            from fetch_trading_method import event_color, TG_ICON
             try:
-                send_message(token, chat_id, format_trading_method_summary(
+                from fetch_trading_method import event_color, TG_ICON
+                resp = send_message(token, chat_id, format_trading_method_summary(
                     today_str, trading_method, icon_of=lambda ev: TG_ICON[event_color(ev)]))
+                tm_pushed = bool((resp or {}).get('ok'))
+                if not tm_pushed:
+                    raise RuntimeError(f'TG ok=false: {(resp or {}).get("description")}')
                 time.sleep(1)
                 print(f'  ✓ 交易方法異動文字推送: {len(tm_alerts)} 則')
             except Exception as e:
+                tg_failed.append('交易方法異動文字')
                 print(f'  ⚠️ 交易方法異動文字推送失敗 (略過): {e}')
             try:
+                from fetch_trading_method import event_color
                 tm_png = REPORTS_DIR / f'eps_trading_method_{today_str}.png'
                 tm_rows = trading_method.get("official_rows") or []
                 n = lambda mk: sum(1 for r in tm_rows if r["market"] == mk and r["altered"])  # noqa: E731
@@ -512,25 +530,39 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
                 time.sleep(1)
                 print(f'  ✓ 交易方法異動 PNG 推送: {tm_png.name}')
             except Exception as e:
+                tg_failed.append('交易方法異動 PNG')
                 print(f'  ⚠️ 交易方法異動 PNG 失敗 (略過): {e}')
 
         # 7d. Excel 完整檔 (官方 EPS + 自結速報 + 全額交割分頁) — 一律送
         tm_cap = f' / {len(tm_alerts)} 全額交割異動' if tm_alerts else ''
-        send_document(token, chat_id, str(excel_path),
-                      caption=f'📊 EPS 日報 {today_str} '
-                              f'({stats["new_count"]} 新季報 / {len(self_reported or [])} 自結{tm_cap})')
-        print('  ✓ TG 推播完成')
+        try:
+            send_document(token, chat_id, str(excel_path),
+                          caption=f'📊 EPS 日報 {today_str} '
+                                  f'({stats["new_count"]} 新季報 / {len(self_reported or [])} 自結{tm_cap})')
+            print('  ✓ Excel 推送')
+        except Exception as e:
+            tg_failed.append('Excel')
+            print(f'  ⚠️ Excel 推送失敗: {e}')
+        if tg_failed:
+            print(f'  ⚠️ TG 推播結束, {len(tg_failed)} 項失敗: {"、".join(tg_failed)}')
+        else:
+            print('  ✓ TG 推播完成')
     else:
         print('[6] 無新季報也無自結也無全額交割異動，跳過 TG 推播')
 
     # 全額交割狀態檔 — 推播後才存 (GHA commit data/trading_method/)
+    #   有異動且有推 TG 時, 要「交易方法異動文字」真的送成功才存; 否則下一輪重推, 不漏
+    #   (--no-tg 本機測試 / 無異動 → 照舊直接存, 本機測試請設 TM_STATE_DIR 指暫存夾)
     if trading_method:
-        try:
-            from fetch_trading_method import save_state
-            save_state(trading_method)
-            print('  ✓ 全額交割狀態檔已更新')
-        except Exception as e:
-            print(f'  ⚠️ 全額交割狀態檔寫入失敗: {e}')
+        if tm_alerts and not no_tg and not tm_pushed:
+            print('  ⚠️ 交易方法異動文字未推送成功 → 不更新全額交割狀態檔 (下一輪重推)')
+        else:
+            try:
+                from fetch_trading_method import save_state
+                save_state(trading_method)
+                print('  ✓ 全額交割狀態檔已更新')
+            except Exception as e:
+                print(f'  ⚠️ 全額交割狀態檔寫入失敗: {e}')
 
     print(f'\n=== 完成 ===')
     return {'stats': stats, 'excel': str(excel_path), 'releases_count': len(releases)}

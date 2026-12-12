@@ -4,6 +4,7 @@ Telegram Bot 通知模組
 - send_document: 附 Excel 檔
 - send_photo: PNG 圖片
 - _post 內建 3 次 retry, 避開 TG 偶發 SSL connection reset (WinError 10054)
+  4xx (429 除外) = 請求本身有問題 (HTML 解析錯 / chat 不存在), 重試沒用 → 不重試, 印 TG description 後 raise
 """
 import os
 import json
@@ -53,11 +54,15 @@ def _post(method: str, token: str, data: dict, file_path: str = None,
     """call Telegram API with retry.
 
     - 處理 TG 偶發 SSL connection reset (WinError 10054 / ConnectionResetError)
-    - 處理 4xx/5xx HTTPError (TG 有時回 429 rate limit)
+    - 5xx / 429 rate limit / 網路錯誤 → 重試 (429 依 TG 給的 retry_after 等)
+    - 其他 4xx (400 HTML 解析錯、403 被封鎖…) → 不重試, 印 TG description 後直接 raise
+      (HTTPError 是 URLError 的子類, 一定要先攔, 否則 4xx 也會被重試 3 次)
+    - 失敗一律 raise (呼叫端自己 try/except); 200 但 ok:false 則回傳 resp 不 raise
     - file_path 不為 None 時用 multipart upload
     """
     last_err = None
     for attempt in range(1, retries + 1):
+        retry_after = 0
         try:
             req = _build_request(method, token, data, file_path, file_field, file_mime)
             with urllib.request.urlopen(req, timeout=60) as r:
@@ -66,17 +71,35 @@ def _post(method: str, token: str, data: dict, file_path: str = None,
             if not resp.get('ok'):
                 print(f'  [TG] {method} returned ok=false: {resp.get("description")}')
             return resp
+        except urllib.error.HTTPError as e:
+            desc, retry_after = _tg_error_info(e)
+            if 400 <= e.code < 500 and e.code != 429:
+                print(f'  [TG] {method} HTTP {e.code} (不重試): {desc}')
+                raise
+            last_err = e
+            err_s = f'HTTP {e.code}: {desc}'
         except (urllib.error.URLError, ConnectionResetError, TimeoutError) as e:
             last_err = e
-            if attempt < retries:
-                sleep = RETRY_BASE_SLEEP * attempt
-                print(f'  [TG] {method} attempt {attempt}/{retries} failed: '
-                      f'{type(e).__name__}: {str(e)[:80]} — retry in {sleep}s')
-                time.sleep(sleep)
-            else:
-                print(f'  [TG] {method} all {retries} attempts failed')
-                raise
-    raise last_err  # unreachable
+            err_s = f'{type(e).__name__}: {str(e)[:80]}'
+        if attempt < retries:
+            sleep = max(RETRY_BASE_SLEEP * attempt, min(retry_after, 60))
+            print(f'  [TG] {method} attempt {attempt}/{retries} failed: '
+                  f'{err_s} — retry in {sleep}s')
+            time.sleep(sleep)
+        else:
+            print(f'  [TG] {method} all {retries} attempts failed: {err_s}')
+            raise last_err
+
+
+def _tg_error_info(e: 'urllib.error.HTTPError') -> tuple:
+    """從 TG 錯誤回應 body 取 (description, retry_after 秒)。body 讀不到/不是 JSON 時退回 HTTP reason。"""
+    try:
+        body = json.loads(e.read().decode('utf-8', errors='replace'))
+        desc = body.get('description') or e.reason
+        retry_after = int((body.get('parameters') or {}).get('retry_after') or 0)
+        return str(desc)[:300], retry_after
+    except Exception:
+        return str(e.reason)[:300], 0
 
 
 def send_message(token: str, chat_id: str, text: str, parse_mode: str = 'HTML') -> dict:
@@ -157,23 +180,29 @@ def _fmt_reasons(reasons, max_items: int = 2) -> str:
 
 def format_daily_summary(date_str: str, new_releases: list, top_winners: list,
                          monthly_rev_highlights: list = None) -> str:
-    """組裝詳細版摘要訊息 (HTML)。"""
+    """組裝詳細版摘要訊息 (HTML)。所有資料值 (公司名/標籤/AI 理由/季別…) 一律 escape,
+    否則名稱或理由含 < > & 會讓 TG 回 400 can't parse entities, 整則訊息送不出去。"""
+    from html import escape
+
+    def h(v) -> str:
+        return escape(str(v))
+
     lines = []
-    lines.append(f'<b>📊 EPS 日報 {date_str}</b>')
+    lines.append(f'<b>📊 EPS 日報 {h(date_str)}</b>')
     lines.append('━' * 12)
 
     if new_releases:
         lines.append(f'<b>🆕 今日新公告：{len(new_releases)} 檔</b>')
         for r in new_releases[:10]:
-            sid = r['stock_id']
-            name = r.get('name', '')
-            q = r.get('latest_quarter', '')
-            eps = r.get('latest_eps')
+            sid = h(r['stock_id'])
+            name = h(r.get('name', ''))
+            q = h(r.get('latest_quarter', ''))
+            eps = h(r.get('latest_eps'))
             score = r.get('score')
-            label = r.get('label', '')
+            label = h(r.get('label', ''))
             yoy_pct = (r.get('yoy') or {}).get('pct')
             yoy_str = f' YoY {yoy_pct*100:+.0f}%' if yoy_pct is not None else ''
-            vs_full = _fmt_vs_full_year(r)
+            vs_full = h(_fmt_vs_full_year(r))
             vs_str = f' | {vs_full}' if vs_full else ''
             lines.append(f'  <code>{sid}</code> {name} {q} EPS={eps}{yoy_str}{vs_str} {label}')
         if len(new_releases) > 10:
@@ -183,11 +212,11 @@ def format_daily_summary(date_str: str, new_releases: list, top_winners: list,
     if top_winners:
         lines.append(f'<b>🏆 評分 ≥ 8 高度超預期：{len(top_winners)} 檔</b>')
         for r in top_winners[:5]:
-            sid = r['stock_id']
-            name = r.get('name', '')
-            label = r.get('label', '')
-            reasons = _fmt_reasons(r.get('reasons'), max_items=2)
-            vs_full = _fmt_vs_full_year(r)
+            sid = h(r['stock_id'])
+            name = h(r.get('name', ''))
+            label = h(r.get('label', ''))
+            reasons = h(_fmt_reasons(r.get('reasons'), max_items=2))
+            vs_full = h(_fmt_vs_full_year(r))
             vs_str = f'｜{vs_full}' if vs_full else ''
             lines.append(f'  <code>{sid}</code> {name} {label}{vs_str} — {reasons}')
         lines.append('')
@@ -206,17 +235,18 @@ def format_daily_summary(date_str: str, new_releases: list, top_winners: list,
             prior_year = str(int(q0[:4]) - 1)
         except (ValueError, IndexError):
             prior_year = '去年'
+        prior_year = h(prior_year)
         lines.append(f'<b>📈 一季賺贏 {prior_year} 全年：'
                      f'{len(won_full_year)} 檔 (按倍數)</b>')
         for r in won_full_year[:10]:
-            sid = r['stock_id']
-            name = r.get('name', '')
-            eps = r.get('latest_eps')
+            sid = h(r['stock_id'])
+            name = h(r.get('name', ''))
+            eps = h(r.get('latest_eps'))
             pf = r.get('prior_year_full')
             ach = r.get('achievement_pct')
-            label = r.get('label', '')
+            label = h(r.get('label', ''))
             if isinstance(ach, (int, float)) and pf:
-                lines.append(f'  <code>{sid}</code> {name} {eps} / {prior_year}全年{pf} = <b>{ach:.2f}x</b> {label}')
+                lines.append(f'  <code>{sid}</code> {name} {eps} / {prior_year}全年{h(pf)} = <b>{ach:.2f}x</b> {label}')
         if len(won_full_year) > 10:
             lines.append(f'  ...+ {len(won_full_year) - 10} 檔')
         lines.append('')
@@ -224,8 +254,8 @@ def format_daily_summary(date_str: str, new_releases: list, top_winners: list,
     if monthly_rev_highlights:
         lines.append(f'<b>💰 月營收 YoY ≥ +50%：{len(monthly_rev_highlights)} 檔</b>')
         for r in monthly_rev_highlights[:5]:
-            sid = r['stock_id']
-            name = r.get('name', '')
+            sid = h(r['stock_id'])
+            name = h(r.get('name', ''))
             yoy = r.get('rev_yoy', 0)
             lines.append(f'  <code>{sid}</code> {name} {yoy:+.0f}%')
         lines.append('')
@@ -240,31 +270,37 @@ def format_self_reported_summary(date_str: str, records: list) -> str:
 
     與官方季報分流: 這裡的 EPS 是「自結月/累計數」, 不是季報 EPS。
     有自結EPS 的排前 (領先訊號最有價值), 純營收的殿後。
+    資料值 (公司名/類別/標籤/AI 理由…) 一律 escape, 避免 < > & 讓 TG HTML 解析失敗。
     """
+    from html import escape
+
+    def h(v) -> str:
+        return escape(str(v))
+
     srt = sorted(records,
                  key=lambda r: (r.get('score') if r.get('score') is not None else -99,
                                 r.get('eps') if r.get('eps') is not None else -999),
                  reverse=True)
-    lines = [f'<b>🆕 自結速報 {date_str}</b>（{len(records)} 檔）',
+    lines = [f'<b>🆕 自結速報 {h(date_str)}</b>（{len(records)} 檔）',
              '<i>注意/處置股月自結 + 自願自結，領先官方財報</i>',
              '━' * 12]
     for r in srt[:20]:
-        sid = r.get('stock_id', '')
-        name = r.get('name', '')
-        cat = r.get('source_type', '')
+        sid = h(r.get('stock_id', ''))
+        name = h(r.get('name', ''))
+        cat = h(r.get('source_type', ''))
         eps = r.get('eps')
         if eps is None:
             rev = r.get('revenue')
             eps_s = f'自結營收 {rev:,}仟' if isinstance(rev, (int, float)) else 'EPS —'
         else:
             star = '*' if str(r.get('eps_source', '')).endswith('computed') else ''
-            eps_s = f'EPS {eps}{star}'
+            eps_s = f'EPS {h(eps)}{star}'
         yoy = r.get('eps_yoy')
         yoy_s = f' YoY{yoy * 100:+.0f}%' if yoy is not None else ''
         label = r.get('label', '')
-        label_s = f' {label}' if label and label != '—' else ''
+        label_s = f' {h(label)}' if label and label != '—' else ''
         reasons = r.get('reasons')
-        reason_s = f' — {reasons}' if isinstance(reasons, str) and reasons else ''
+        reason_s = f' — {h(reasons)}' if isinstance(reasons, str) and reasons else ''
         fut_mark = ' ⚡' if r.get('has_futures') else ''
         lines.append(f'  <code>{sid}</code> {name}{fut_mark}〔{cat}〕{eps_s}{yoy_s}{label_s}{reason_s}')
     if len(records) > 20:

@@ -526,6 +526,36 @@ def render_trading_method_png(rows: list, title: str, out_path: str, date_str: s
     return out_path
 
 
+def merge_pngs_vertical(paths: list, out_path: str, gap: int = 24) -> tuple:
+    """把多張 PNG 由上往下接成一張 (TG 日報 8 則合成 3 則用, 2026-12-12)。
+    寬度取最寬那張, 較窄的靠左、右邊補白; 圖與圖之間留 gap 高的白底加一條灰線。
+    回傳 (寬, 高)。paths 空 → ValueError。"""
+    if not paths:
+        raise ValueError('merge_pngs_vertical: 沒有圖')
+    imgs = []
+    try:
+        for p in paths:
+            with Image.open(p) as im:
+                imgs.append(im.convert('RGB'))
+        width = max(im.width for im in imgs)
+        height = sum(im.height for im in imgs) + gap * (len(imgs) - 1)
+        canvas = Image.new('RGB', (width, height), color=(255, 255, 255))
+        draw = ImageDraw.Draw(canvas)
+        y = 0
+        for i, im in enumerate(imgs):
+            if i:
+                mid = y + gap // 2
+                draw.line([(0, mid), (width, mid)], fill=(160, 160, 160), width=2)
+                y += gap
+            canvas.paste(im, (0, y))
+            y += im.height
+        canvas.save(out_path, format='PNG', optimize=True)
+        return width, height
+    finally:
+        for im in imgs:
+            im.close()
+
+
 if __name__ == '__main__':
     sys.stdout.reconfigure(encoding='utf-8')
     sample = [

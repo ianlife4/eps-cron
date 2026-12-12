@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 from datetime import datetime
 from pathlib import Path
 
@@ -29,9 +30,10 @@ from fetch_revenue import fetch_monthly_revenue, fetch_batch_monthly, analyze_re
 from compare import analyze_one, freshest_quarter_end, quarter_label, build_first_seen_map
 from score import score_rule_based
 from report import build_report
-from notify import (send_message, send_document, send_photo, format_daily_summary,
-                    format_self_reported_summary, format_trading_method_summary)
-from render_image import render_releases_png, render_self_reported_png, render_trading_method_png
+from notify import (send_message, send_document, send_photo, md_date, format_eps_daily,
+                    split_tg_text, html_to_plain, photo_fits_tg, quiet_now_tw, TM_SECTION_MARK)
+from render_image import (render_releases_png, render_self_reported_png, render_trading_method_png,
+                          merge_pngs_vertical)
 from fetch_mops import fetch_mops_supplement
 
 # AI 評分 (可選, 沒 API key 自動 fallback 到規則版)
@@ -97,6 +99,33 @@ def detect_new_releases(today_eps: dict, yesterday_eps: dict, freshest_q: str) -
         if yesterday_latest != today_latest:
             new.add(sid)  # 昨天還沒這季 → 是真正新公告
     return new
+
+
+def _send_text(token: str, chat_id: str, text: str) -> str:
+    """送一段 HTML 文字 (夜間自動靜音)。回傳 'html' = 送成功; 'plain' = TG 回 400 (多半是 HTML 解析錯),
+    已拿掉標籤改純文字重送成功; '' = 失敗。合併成一則後一個壞字元會拖垮四段內容, 所以留這個保底。"""
+    try:
+        resp = send_message(token, chat_id, text, silent=quiet_now_tw())
+        how = 'html'
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            print(f'  ⚠️ TG HTTP {e.code}: {e}')
+            return ''
+        print('  ⚠️ TG 回 400 (HTML 可能有誤), 改純文字重送一次')
+        try:
+            resp = send_message(token, chat_id, html_to_plain(text), parse_mode=None,
+                                silent=quiet_now_tw())
+            how = 'plain'
+        except Exception as e2:
+            print(f'  ⚠️ 純文字重送也失敗: {e2}')
+            return ''
+    except Exception as e:
+        print(f'  ⚠️ TG 送出失敗: {e}')
+        return ''
+    if not (resp or {}).get('ok'):
+        print(f'  ⚠️ TG ok=false: {(resp or {}).get("description")}')
+        return ''
+    return how
 
 
 def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
@@ -388,16 +417,24 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
                  self_reported=self_reported, trading_method=trading_method)
     print(f'  產出: {excel_path} (當期: {q_label})')
 
-    # 7. 發 Telegram — 有新季報公告 或 有自結資料 就推 (自結不靠季報觸發)
-    #    每一則 send_* 各自 try/except: 一則失敗只記 log, 後面照推 (不再因第一則失敗整包沒送)
-    tm_pushed = False   # 交易方法異動文字是否推送成功 → 決定狀態檔能不能存
+    # 7. 發 Telegram — 有新季報公告 或 有自結資料 或 有全額交割異動 就推 (自結不靠季報觸發)
+    #    2026-12-12 TG 通知整理第 3 批: 原本最多 8 則 (摘要文字 / 新季報圖 / 贏全年圖 / 自結文字 / 自結圖 /
+    #    全額交割文字 / 全額交割圖 / Excel) 合成 3 則:
+    #      ① 一則文字: 新季報 / 贏全年 / 自結 / 全額交割 四段 (沒內容的段不出現); >4096 字依行分段, 第 2 段起「（續 i/n）」
+    #      ② 一張合併圖: 各張 PNG 由上往下接成一張; 超過 sendPhoto 限制 (寬+高>10000 / 長寬比>20 / >10MB)
+#         或長邊 > 1600 (bot 相片會被壓到約 1280, 字太小) 改 sendDocument; 合併失敗退回逐張 sendPhoto
+    #      ③ Excel (不變)
+    #    每一則各自 try/except: 一則失敗只記 log, 後面照推。台灣時間 23:00–07:30 送出 → 靜音 (GHA 可能延遲)。
+    tm_pushed = False   # 含「全額交割」段落的文字是否推送成功 → 決定狀態檔能不能存
     tg_failed = []      # 推送失敗的項目 (log 用)
     if no_tg:
         print('[6] --no-tg, 跳過 Telegram')
     elif stats['new_count'] > 0 or force_all or self_reported or tm_alerts:
-        print('[6] 推 Telegram...')
+        print('[6] 推 Telegram (文字 / 合併圖 / Excel 共 3 則)...')
         token = os.environ['TG_BOT_TOKEN']
         chat_id = os.environ['TG_CHAT_ID']
+        if quiet_now_tw():
+            print('  (台灣時間 23:00–07:30, 這次靜音送出)')
 
         # 今日新季報公告: 日期 desc → score desc → EPS desc (今日剛公告排最上)
         new_only_unsorted = [r for r in releases if r.get('is_new')]
@@ -410,135 +447,178 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
             ),
             reverse=True,
         )
-
-        # 7-0. 有新季報才推 EPS 摘要 + 今日新公告 / 贏全年 PNG
-        if new_only or force_all:
-            winners = [r for r in new_only if (r.get('score') or 0) >= 8]
-            try:
-                msg = format_daily_summary(today_str, new_only[:30], winners)
-                send_message(token, chat_id, msg)
-                time.sleep(1)
-                print('  ✓ EPS 摘要文字推送')
-            except Exception as e:
-                tg_failed.append('EPS 摘要文字')
-                print(f'  ⚠️ EPS 摘要文字推送失敗 (略過, 繼續推 PNG/Excel): {e}')
-
-            # 7a. PNG 表格預覽 (固定 30 筆, 日期 desc 排序)
-            try:
-                png_path = REPORTS_DIR / f'eps_daily_{today_str}.png'
-                render_releases_png(
-                    new_only_unsorted,  # render_releases_png 內會用 sort_by_date 再排
-                    title=f'🆕 今日新公告 ({len(new_only)} 檔, 日期降冪 top {min(30, len(new_only))})',
-                    out_path=str(png_path),
-                    date_str=today_str,
-                    max_rows=30,
-                    first_seen_map=first_seen_map,
-                    today_str=today_str,
-                    sort_by_date=True,
-                )
-                send_photo(token, chat_id, str(png_path),
-                           caption=f'📸 {today_str} 今日新公告速覽')
-                time.sleep(1)
-                print(f'  ✓ PNG 推送: {png_path.name}')
-            except Exception as e:
-                tg_failed.append('今日新公告 PNG')
-                print(f'  ⚠️ PNG 渲染/推送失敗 (略過, 不影響 Excel 推送): {e}')
-
-            # 7b. 已贏全年確認 (評分降冪) PNG
-            won = [r for r in releases
-                   if r.get('latest_quarter') == q_label and
-                   (lambda ach: (isinstance(ach, (int, float)) and ach >= 1.0)
-                    or (ach == 'prior_loss' and (r.get('latest_eps') or 0) > 0)
-                    or (r.get('prior_year_full') is not None and r['prior_year_full'] < 0
-                        and (r.get('latest_eps') or 0) > 0))(r.get('achievement_pct'))]
-            if won:
-                try:
-                    won_png = REPORTS_DIR / f'eps_won_{today_str}.png'
-                    render_releases_png(
-                        won,
-                        title=f'🏆 已確認 {q_label} EPS 已贏 {int(q_label[:4])-1} 全年 ({len(won)} 檔)',
-                        out_path=str(won_png),
-                        date_str=today_str,
-                        max_rows=30,
-                        first_seen_map=first_seen_map,
-                        today_str=today_str,
-                        subtitle=f'評分降冪 top {min(30, len(won))} | 今日公告鮮綠突顯',
-                    )
-                    send_photo(token, chat_id, str(won_png),
-                               caption=f'🏆 一季賺贏全年明星 ({len(won)} 檔)')
-                    time.sleep(1)
-                    print(f'  ✓ 贏全年 PNG 推送: {won_png.name}')
-                except Exception as e:
-                    tg_failed.append('贏全年 PNG')
-                    print(f'  ⚠️ 贏全年 PNG 失敗 (略過): {e}')
-        else:
-            print('  (今日無新季報公告, 略過 EPS 摘要/PNG)')
-
-        # 7c. 自結速報 — 即使今天沒新季報也推 (領先訊號的重點): 文字摘要 + PNG 表格
-        if self_reported:
-            try:
-                send_message(token, chat_id,
-                             format_self_reported_summary(today_str, self_reported))
-                time.sleep(1)
-                print(f'  ✓ 自結速報文字推送: {len(self_reported)} 檔')
-            except Exception as e:
-                tg_failed.append('自結摘要文字')
-                print(f'  ⚠️ 自結摘要文字推送失敗 (略過): {e}')
-            try:
-                sr_png = REPORTS_DIR / f'eps_self_reported_{today_str}.png'
-                render_self_reported_png(
-                    self_reported,
-                    title=f'🆕 自結速報 ({len(self_reported)} 檔, 領先官方財報)',
-                    out_path=str(sr_png), date_str=today_str, max_rows=30,
-                )
-                send_photo(token, chat_id, str(sr_png),
-                           caption=f'📸 {today_str} 自結速報速覽 ({len(self_reported)} 檔)')
-                time.sleep(1)
-                print(f'  ✓ 自結速報 PNG 推送: {sr_png.name}')
-            except Exception as e:
-                tg_failed.append('自結 PNG')
-                print(f'  ⚠️ 自結 PNG 渲染/推送失敗 (略過, 不影響文字+Excel): {e}')
-
-        # 7c2. 全額交割/交易方法異動 — 有新事件才推: 文字摘要 + PNG (變更紅/恢復綠)
-        #      文字推送成功 (tm_pushed) 才存狀態檔; 失敗 → 不存, 下一輪當新事件重推
+        # 新季報 / 贏全年 兩段 (含圖) 照舊只在「有新季報或 force_all」時出現
+        show_new = bool(new_only or force_all)
+        winners = [r for r in new_only if (r.get('score') or 0) >= 8] if show_new else []
+        # 已贏全年確認: 當季累計 EPS ≥ 去年全年, 或去年全年虧損今年轉盈 (評分降冪)
+        won = [r for r in releases
+               if r.get('latest_quarter') == q_label and
+               (lambda ach: (isinstance(ach, (int, float)) and ach >= 1.0)
+                or (ach == 'prior_loss' and (r.get('latest_eps') or 0) > 0)
+                or (r.get('prior_year_full') is not None and r['prior_year_full'] < 0
+                    and (r.get('latest_eps') or 0) > 0))(r.get('achievement_pct'))] if show_new else []
+        if not show_new:
+            print('  (今日無新季報公告, 文字與圖不含新季報/贏全年)')
+        tm_color = None
         if tm_alerts:
             try:
-                from fetch_trading_method import event_color, TG_ICON
-                resp = send_message(token, chat_id, format_trading_method_summary(
-                    today_str, trading_method, icon_of=lambda ev: TG_ICON[event_color(ev)]))
-                tm_pushed = bool((resp or {}).get('ok'))
-                if not tm_pushed:
-                    raise RuntimeError(f'TG ok=false: {(resp or {}).get("description")}')
-                time.sleep(1)
-                print(f'  ✓ 交易方法異動文字推送: {len(tm_alerts)} 則')
+                from fetch_trading_method import event_color as tm_color
             except Exception as e:
-                tg_failed.append('交易方法異動文字')
-                print(f'  ⚠️ 交易方法異動文字推送失敗 (略過): {e}')
-            try:
-                from fetch_trading_method import event_color
-                tm_png = REPORTS_DIR / f'eps_trading_method_{today_str}.png'
-                tm_rows = trading_method.get("official_rows") or []
-                n = lambda mk: sum(1 for r in tm_rows if r["market"] == mk and r["altered"])  # noqa: E731
-                render_trading_method_png(
-                    tm_alerts, title=f'全額交割/交易方法異動 ({len(tm_alerts)} 則)',
-                    out_path=str(tm_png), date_str=today_str, color_of=event_color,
-                    foot_lines=[f'目前全額交割: 上市 {n("上市")} 檔 / 上櫃 {n("上櫃")} 檔 (完整名單見 Excel「全額交割名單」)',
-                                '恢復條件: 上市=最近二期淨值均>=股本1/2; 上櫃=最近一期>=股本1/2且較前期增加',
-                                '深紅=全額+分盤  紅=新列/併案  橘=續列  黃=取消分盤  綠=恢復  灰=名單移出(待確認)  ◆=有股期'])
-                send_photo(token, chat_id, str(tm_png),
-                           caption=f'⚠️ {today_str} 全額交割異動 ({len(tm_alerts)} 則)')
-                time.sleep(1)
-                print(f'  ✓ 交易方法異動 PNG 推送: {tm_png.name}')
-            except Exception as e:
-                tg_failed.append('交易方法異動 PNG')
-                print(f'  ⚠️ 交易方法異動 PNG 失敗 (略過): {e}')
+                print(f'  ⚠️ 載入全額交割顏色對照失敗 (改用預設分段): {e}')
 
-        # 7d. Excel 完整檔 (官方 EPS + 自結速報 + 全額交割分頁) — 一律送
-        tm_cap = f' / {len(tm_alerts)} 全額交割異動' if tm_alerts else ''
+        # 7a. 一則文字 (四段)。含全額交割段落的那幾段都送成功才算 tm_pushed (失敗 → 不存狀態檔, 下一輪重推)
+        try:
+            fmt_failed = []
+            msg = format_eps_daily(
+                today_str, show_new=show_new, new_releases=new_only, top_winners=winners,
+                won_all=won, q_label=q_label, self_reported=self_reported,
+                trading_method=trading_method if tm_alerts else None, color_of=tm_color,
+                failed=fmt_failed)
+            tg_failed += fmt_failed
+            segs = split_tg_text(msg)
+            tm_idx = next((i for i, s in enumerate(segs) if TM_SECTION_MARK in s), None)
+            seg_ok = []
+            for i, seg in enumerate(segs):
+                label = '日報文字' + (f' 第 {i + 1}/{len(segs)} 段' if len(segs) > 1 else '')
+                how = _send_text(token, chat_id, seg)
+                seg_ok.append(bool(how))
+                if not how:
+                    tg_failed.append(label)
+                    print(f'  ⚠️ {label}推送失敗 (略過, 繼續推圖/Excel)')
+                else:
+                    if how == 'plain':
+                        tg_failed.append(f'{label} HTML 被拒，已改純文字送出')
+                    print(f'  ✓ {label}推送 ({len(seg)} 字)')
+                time.sleep(1)
+            if tm_alerts:
+                tm_pushed = tm_idx is not None and all(seg_ok[tm_idx:])
+        except Exception as e:
+            tg_failed.append('日報文字')
+            print(f'  ⚠️ 日報文字排版/推送失敗 (略過, 繼續推圖/Excel): {e}')
+
+        # 7b. 合併圖: 各張各自渲染 (一張壞不影響其他張), 再由上往下接成一張送出
+        pngs, cap_parts, truncated = [], [], False
+
+        def _render(label, cap, path, fn, *args, **kwargs):
+            try:
+                fn(*args, out_path=str(path), **kwargs)
+                pngs.append(str(path))
+                cap_parts.append(cap)
+                print(f'  ✓ {label}圖渲染: {path.name}')
+            except Exception as e:
+                tg_failed.append(f'{label}圖')
+                print(f'  ⚠️ {label}圖渲染失敗 (略過, 其他圖照接): {e}')
+
+        if show_new and new_only:
+            truncated |= len(new_only) > 30
+            _render('今日新季報', f'新季報 {len(new_only)} 家', REPORTS_DIR / f'eps_daily_{today_str}.png',
+                    render_releases_png,
+                    new_only_unsorted,  # render_releases_png 內會用 sort_by_date 再排
+                    title=f'🆕 今日新公告 ({len(new_only)} 檔, 日期降冪 top {min(30, len(new_only))})',
+                    date_str=today_str, max_rows=30, first_seen_map=first_seen_map,
+                    today_str=today_str, sort_by_date=True)
+        if won:
+            truncated |= len(won) > 30
+            try:
+                won_prior = f'{int(q_label[:4]) - 1} 全年'
+            except Exception:
+                won_prior = '去年全年'
+            _render('贏全年', f'贏全年 {len(won)} 家', REPORTS_DIR / f'eps_won_{today_str}.png',
+                    render_releases_png, won,
+                    title=f'🏆 已確認 {q_label} EPS 已贏 {won_prior} ({len(won)} 檔)',
+                    date_str=today_str, max_rows=30, first_seen_map=first_seen_map,
+                    today_str=today_str, subtitle=f'評分降冪 top {min(30, len(won))} | 今日公告鮮綠突顯')
+        if self_reported:
+            truncated |= len(self_reported) > 30
+            _render('自結速報', f'自結 {len(self_reported)} 家', REPORTS_DIR / f'eps_self_reported_{today_str}.png',
+                    render_self_reported_png, self_reported,
+                    title=f'🆕 自結速報 ({len(self_reported)} 檔, 領先官方財報)',
+                    date_str=today_str, max_rows=30)
+        if tm_alerts:
+            tm_rows = (trading_method or {}).get("official_rows") or []
+            n = lambda mk: sum(1 for r in tm_rows if r["market"] == mk and r["altered"])  # noqa: E731
+            truncated |= len(tm_alerts) > 30
+            try:
+                tm_foot = [f'目前全額交割: 上市 {n("上市")} 檔 / 上櫃 {n("上櫃")} 檔 (完整名單見 Excel「全額交割名單」)',
+                           '恢復條件: 上市=最近二期淨值均>=股本1/2; 上櫃=最近一期>=股本1/2且較前期增加',
+                           '深紅=全額+分盤  紅=新列/併案  橘=續列  黃=取消分盤  綠=恢復  灰=名單移出(待確認)  ◆=有股期']
+            except Exception as e:
+                print(f'  ⚠️ 全額交割名單統計失敗 (圖下方說明略過): {e}')
+                tm_foot = []
+            _render('全額交割異動', f'全額交割異動 {len(tm_alerts)} 則',
+                    REPORTS_DIR / f'eps_trading_method_{today_str}.png',
+                    render_trading_method_png, tm_alerts,
+                    title=f'全額交割/交易方法異動 ({len(tm_alerts)} 則)',
+                    date_str=today_str, color_of=tm_color, foot_lines=tm_foot)
+
+        if pngs:
+            merge_ok = False
+            try:
+                merged = REPORTS_DIR / f'eps_daily_all_{today_str}.png'
+                w, h = merge_pngs_vertical(pngs, str(merged))
+                fits = photo_fits_tg(w, h, merged.stat().st_size)
+                merge_ok = True
+
+                def _cap(as_doc):
+                    notes = []
+                    if len(pngs) > 1:
+                        notes.append(f'由上而下 {len(pngs)} 張表')
+                    if truncated:
+                        notes.append('每張最多列 30 筆，完整看 Excel')
+                    if as_doc and fits:
+                        notes.append('相片傳送失敗，改用檔案傳送')
+                    elif as_doc:
+                        notes.append('圖太長，改用檔案傳送，點開看原尺寸')
+                    cap = f'EPS 日報 {md_date(today_str)} 圖表：{"、".join(cap_parts)}'
+                    return cap + ('\n\n' + '；'.join(notes) if notes else '')
+
+                sent_as = None
+                if fits:
+                    try:
+                        resp = send_photo(token, chat_id, str(merged), caption=_cap(False),
+                                          silent=quiet_now_tw())
+                        if (resp or {}).get('ok'):
+                            sent_as = 'photo'
+                            try:   # 記下 TG 實際存的最大尺寸, 確認 bot 相片被壓到多少
+                                ph = (resp.get('result') or {}).get('photo') or []
+                                if ph:
+                                    print(f'  (TG 相片實際尺寸 {ph[-1].get("width")}x{ph[-1].get("height")})')
+                            except Exception:
+                                pass
+                        else:
+                            print(f'  ⚠️ 合併圖 sendPhoto ok=false: {(resp or {}).get("description")}, 改用 sendDocument')
+                    except Exception as e:
+                        print(f'  ⚠️ 合併圖 sendPhoto 失敗 ({e}), 改用 sendDocument')
+                if sent_as is None:
+                    resp = send_document(token, chat_id, str(merged), caption=_cap(True),
+                                         silent=quiet_now_tw())
+                    if not (resp or {}).get('ok'):
+                        raise RuntimeError(f'TG ok=false: {(resp or {}).get("description")}')
+                    sent_as = 'document'
+                time.sleep(1)
+                print(f'  ✓ 合併圖推送 ({len(pngs)} 張接成 {w}x{h}, {sent_as}): {merged.name}')
+            except Exception as e:
+                tg_failed.append('合併圖')
+                print(f'  ⚠️ 合併圖合併/推送失敗 (略過, 不影響 Excel 推送): {e}')
+                if not merge_ok:   # 合併本身壞了 → 退回逐張送, 圖不要整批消失
+                    for i, p in enumerate(pngs, 1):
+                        try:
+                            send_photo(token, chat_id, str(p),
+                                       caption=f'EPS 日報 {md_date(today_str)} 圖表 {i}/{len(pngs)}（合併失敗，改逐張送）',
+                                       silent=quiet_now_tw())
+                            time.sleep(1)
+                        except Exception as e2:
+                            print(f'  ⚠️ 逐張送第 {i} 張失敗: {e2}')
+        else:
+            print('  (沒有任何圖, 不送圖)')
+
+        # 7c. Excel 完整檔 (官方 EPS + 自結速報 + 全額交割分頁) — 一律送
+        tm_cap = f'、全額交割異動 {len(tm_alerts)} 則' if tm_alerts else ''
         try:
             send_document(token, chat_id, str(excel_path),
-                          caption=f'📊 EPS 日報 {today_str} '
-                                  f'({stats["new_count"]} 新季報 / {len(self_reported or [])} 自結{tm_cap})')
+                          caption=f'EPS 日報 {md_date(today_str)} 完整 Excel：'
+                                  f'新季報 {stats["new_count"]} 家、自結 {len(self_reported or [])} 家{tm_cap}',
+                          silent=quiet_now_tw())
             print('  ✓ Excel 推送')
         except Exception as e:
             tg_failed.append('Excel')
@@ -558,11 +638,11 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
         print('[6] 無新季報也無自結也無全額交割異動，跳過 TG 推播')
 
     # 全額交割狀態檔 — 推播後才存 (GHA commit data/trading_method/)
-    #   有異動且有推 TG 時, 要「交易方法異動文字」真的送成功才存; 否則下一輪重推, 不漏
+    #   有異動且有推 TG 時, 要日報文字裡「含全額交割段落」的那幾段真的送成功才存; 否則下一輪重推, 不漏
     #   (--no-tg 本機測試 / 無異動 → 照舊直接存, 本機測試請設 TM_STATE_DIR 指暫存夾)
     if trading_method:
         if tm_alerts and not no_tg and not tm_pushed:
-            print('  ⚠️ 交易方法異動文字未推送成功 → 不更新全額交割狀態檔 (下一輪重推)')
+            print('  ⚠️ 含全額交割段落的日報文字未推送成功 → 不更新全額交割狀態檔 (下一輪重推)')
         else:
             try:
                 from fetch_trading_method import save_state

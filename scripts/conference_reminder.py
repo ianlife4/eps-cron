@@ -31,8 +31,9 @@ def fetch_json(url):
 # ---------- 財報申報名單 (一般業+金融各業別, 上市+上櫃) ----------
 def filed_map():
     """回傳 (code -> (年度, 季別) 已申報的最新季, 抓取失敗的來源清單)
-    失敗 = 連線/解析例外, 或一般業(ci)表解析出 0 筆 (ci 上市/上櫃各上千家, 0 筆一定是異常;
-    TPEx 金融業別表平常就可能只有空白佔位列, 不算失敗)。"""
+    失敗 = 一般業(ci)表連線/解析例外或 0 筆 (ci 上市/上櫃各上千家, 0 筆一定是異常)。
+    金融業別小表 (basi/bd/fh/ins/mim) 失敗只印 warn、不算失敗: 它們平常就會偶發 522 或只回空白佔位列
+    (12/04 實測 TPEx fh 522), 算進去會讓整份提醒的「未公布」全變成「查不到」。"""
     out = {}
     failed = []
     suffixes = ["ci", "basi", "bd", "fh", "ins", "mim"]
@@ -56,7 +57,8 @@ def filed_map():
                 if sfx == "ci" and n == 0:
                     raise ValueError("一般業表 0 筆")
             except Exception as ex:
-                failed.append(name)
+                if sfx == "ci":
+                    failed.append(name)
                 print(f"warn: {name} {ex}", file=sys.stderr)
     return out, failed
 

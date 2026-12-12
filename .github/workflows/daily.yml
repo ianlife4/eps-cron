@@ -93,6 +93,16 @@ jobs:
             echo "✓ Committed snapshot + report"
           fi
 
+      # 2026-12-12: main.py 改成單則推播失敗不中斷 (後面照送、snapshot 照 commit);
+      #   有任何一則失敗就在這裡讓 run 變紅, 不會靜默
+      - name: Fail if any TG push failed
+        if: always()
+        run: |
+          if [ -f logs/tg_failed.txt ]; then
+            echo "::error::TG 推播有失敗: $(cat logs/tg_failed.txt)"
+            exit 1
+          fi
+
       - name: Upload report as artifact
         if: always()
         uses: actions/upload-artifact@v4

@@ -545,6 +545,13 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
             print(f'  ⚠️ Excel 推送失敗: {e}')
         if tg_failed:
             print(f'  ⚠️ TG 推播結束, {len(tg_failed)} 項失敗: {"、".join(tg_failed)}')
+            # 單則失敗不擋後面 (2026-12-12), 但不能讓 GHA 變綠燈沒人知道:
+            #   寫 marker, daily.yml 在 commit 之後檢查 → 該次 run 標紅 (GitHub 會寄失敗信)
+            try:
+                (BASE / 'logs').mkdir(exist_ok=True)
+                (BASE / 'logs' / 'tg_failed.txt').write_text('、'.join(tg_failed), encoding='utf-8')
+            except Exception as e:
+                print(f'  (tg_failed marker 寫不進去: {e})')
         else:
             print('  ✓ TG 推播完成')
     else:

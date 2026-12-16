@@ -271,8 +271,17 @@
    "managed": false,
    "suspended": false,
    "freq": ""
+  },
+  "020040": {
+   "name": "元大上櫃ESG龍頭N",
+   "market": "上櫃",
+   "altered": false,
+   "periodic": false,
+   "managed": false,
+   "suspended": true,
+   "freq": ""
   }
  },
- "fetched_at": "2026-12-15T12:13:41",
- "date": "2026-12-15"
+ "fetched_at": "2026-12-16T12:15:52",
+ "date": "2026-12-16"
 }

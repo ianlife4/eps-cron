@@ -96,10 +96,10 @@
    "name": "嘉鋼",
    "market": "上櫃",
    "altered": true,
-   "periodic": false,
+   "periodic": true,
    "managed": false,
    "suspended": false,
-   "freq": ""
+   "freq": "030"
   },
   "3064": {
    "name": "泰偉",
@@ -227,6 +227,15 @@
    "suspended": false,
    "freq": ""
   },
+  "6870": {
+   "name": "騰雲",
+   "market": "上櫃",
+   "altered": false,
+   "periodic": false,
+   "managed": false,
+   "suspended": true,
+   "freq": ""
+  },
   "8084": {
    "name": "巨虹",
    "market": "上櫃",
@@ -282,6 +291,6 @@
    "freq": ""
   }
  },
- "fetched_at": "2026-12-16T12:15:52",
- "date": "2026-12-16"
+ "fetched_at": "2026-12-17T12:18:21",
+ "date": "2026-12-17"
 }

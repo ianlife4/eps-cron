@@ -20,15 +20,6 @@
    "suspended": false,
    "freq": ""
   },
-  "2314": {
-   "name": "台揚",
-   "market": "上市",
-   "altered": true,
-   "periodic": true,
-   "managed": false,
-   "suspended": false,
-   "freq": ""
-  },
   "2321": {
    "name": "東訊",
    "market": "上市",
@@ -282,6 +273,6 @@
    "freq": ""
   }
  },
- "fetched_at": "2026-12-18T12:12:18",
- "date": "2026-12-18"
+ "fetched_at": "2026-12-21T12:10:27",
+ "date": "2026-12-21"
 }

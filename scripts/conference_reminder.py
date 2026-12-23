@@ -4,7 +4,7 @@
 - 財報過沒過: TWSE/TPEX OpenAPI 季度損益表 — 已申報本季 = ✅, 未申報 = 🔴 置頂
   (OpenAPI 抓失敗 → 該公司標 🟡「財報狀態查不到」, 不能當成未公布)
 - 每檔附: 覆蓋外資、上次報告 + 判讀（已反應/尚無反應→可能補報告）
-- 「明日」= 下一個交易日 (週五預告下週一)
+- 「明日」= 下一個交易日 (跳週末＋休市日: 證交所 OpenAPI ∪ 寫死清單 HOLIDAYS_FIXED)
 - 今天+下一個交易日都沒場次 → 靜默不推 (場次資料斷更時改推一則 [警報])
 - 2026-12-12 排版統一: 改 HTML (粗體小標), 動態文字一律 html.escape;
   第一行一句結論、空一行、一場一行、燈號只用 🔴 🟡 ✅
@@ -82,14 +82,65 @@ def need_quarter(d):
     if m <= 9:  return (y, 2)
     return (y, 3)
 
-def next_trading_day(d):
-    """下一個交易日 (週五 → 下週一)。
-    repo 內沒有台股交易日曆 helper 也沒有休市日清單 → 目前只跳過週六、週日;
-    國定假日/颱風假不會跳過 (連假前一天會預告假日當天, 通常沒場次 → 不顯示「明日」段)。"""
+# ---------- 休市日 ----------
+# 來源 1 (優先): 證交所 OpenAPI holidaySchedule — 只給「當年度」(12 月起已切到下一年), FinMind 只有歷史交易日、沒有未來休市日
+# 來源 2 (保底): 下面寫死的平日休市日 (證交所公告), 兩者取聯集。
+# 寫死清單涵蓋年份 = HOLIDAY_YEARS; 超出且 API 也沒給該年 → 只跳週末, 並在訊息加一行提醒要補清單。
+HOLIDAY_URL = "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule"
+HOLIDAY_YEARS = {2026, 2027}   # ← 每年 12 月證交所公告隔年休市日後, 補下一年並更新這裡
+HOLIDAYS_FIXED = {
+    # 2026 (只列 12 月尚未過的平日休市日)
+    "2026-12-25",
+    # 2027 (證交所 116 年公告, 只列平日)
+    "2027-01-01", "2027-02-02", "2027-02-03", "2027-02-04", "2027-02-05",
+    "2027-02-08", "2027-02-09", "2027-02-10", "2027-03-01", "2027-04-05",
+    "2027-04-06", "2027-04-30", "2027-06-09", "2027-09-15", "2027-09-28",
+    "2027-10-11", "2027-10-25", "2027-12-24", "2027-12-31",
+}
+_HOLIDAY_CACHE = None
+
+def holidays():
+    """回傳 (休市日 date set, 有涵蓋的西元年 set)。證交所 API 失敗不影響, 退回寫死清單。
+    API 的「開始交易日 / 最後交易日」是交易日, 要排除; 「市場無交易」是休市。"""
+    global _HOLIDAY_CACHE
+    if _HOLIDAY_CACHE is not None:
+        return _HOLIDAY_CACHE
+    days = {datetime.date.fromisoformat(s) for s in HOLIDAYS_FIXED}
+    years = set(HOLIDAY_YEARS)
+    try:
+        api_years = set()
+        for r in fetch_json(HOLIDAY_URL):
+            raw = str(r.get("Date") or "").strip()
+            name = str(r.get("Name") or "")
+            if not re.fullmatch(r"\d{7}", raw):
+                continue
+            dt = datetime.date(int(raw[:3]) + 1911, int(raw[3:5]), int(raw[5:7]))
+            api_years.add(dt.year)
+            if "交易日" in name:      # 國曆新年開始交易日、春節前最後交易日… 這些天有開盤
+                continue
+            days.add(dt)
+        years |= api_years
+    except Exception as ex:
+        print(f"warn: 證交所休市日 API 失敗, 只用寫死清單: {ex}", file=sys.stderr)
+    _HOLIDAY_CACHE = (days, years)
+    return _HOLIDAY_CACHE
+
+def next_trading_day(d, hol=None):
+    """下一個交易日: 跳過週六、週日和休市日 (12/24 → 12/28、12/31 → 1/4、春節封關 → 開紅盤)。
+    颱風假無法預知, 不處理。hol 測試用, 預設讀 holidays()。"""
+    days = (hol if hol is not None else holidays())[0]
     n = d + datetime.timedelta(days=1)
-    while n.weekday() >= 5:
+    while n.weekday() >= 5 or n in days:
         n += datetime.timedelta(days=1)
     return n
+
+def holiday_coverage_note(nxt, hol=None):
+    """下一個交易日所在年份沒有休市日資料 → 回一句提醒 (純文字); 有涵蓋回 None。"""
+    years = (hol if hol is not None else holidays())[1]
+    if nxt.year in years:
+        return None
+    return (f"休市日清單沒有 {nxt.year} 年，「下一個交易日」只跳週末，可能是假日；"
+            f"請補 scripts/conference_reminder.py 的 HOLIDAYS_FIXED")
 
 def _plain(text):
     """HTML → 純文字 (TG 回 can't parse entities 時的退路)"""
@@ -209,7 +260,7 @@ def event_line(e, filed_flag, compact=False):
         s += "，財報已反應" if e.get("reacted") else "，尚無反應，這場可能補"
     return s
 
-def build_message(td, tm, today, nxt, filed, filed_failed, stale_warn=None):
+def build_message(td, tm, today, nxt, filed, filed_failed, stale_warn=None, hol_note=None):
     """組訊息 (HTML)。td/tm = 今天/下一個交易日的場次; filed/filed_failed = filed_map() 結果;
     stale_warn = stale_warning() 的一句話 (純文字)。"""
     def status(e, d):
@@ -243,6 +294,8 @@ def build_message(td, tm, today, nxt, filed, filed_failed, stale_warn=None):
     if stale_warn:
         notes.append(f"🟡 {h(stale_warn)}，可能是{h(STALE_CAUSE)}")
         notes.append(f"要做什麼：{h(STALE_TODO)}")
+    if hol_note:
+        notes.append(f"🟡 {h(hol_note)}")
     if unk or any(s is None for _, s in tm_st):
         notes.append(f"🟡 證交所/櫃買財報資料有 {len(filed_failed)} 個來源抓不到，標 🟡 的場次請自行確認")
     if notes:
@@ -273,6 +326,9 @@ def main():
     now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
     today = now.date()
     nxt = next_trading_day(today)
+    hol_note = holiday_coverage_note(nxt)
+    if hol_note:
+        print(f"warn: {hol_note}", file=sys.stderr)
 
     data = fetch_json(EVENTS_URL)
     evs = data.get("officialEvents", [])
@@ -290,7 +346,7 @@ def main():
     filed, filed_failed = filed_map()
     print(f"filed companies: {len(filed)}" + (f" (失敗來源: {', '.join(filed_failed)})" if filed_failed else ""))
 
-    text = build_message(td, tm, today, nxt, filed, filed_failed, stale_warn)
+    text = build_message(td, tm, today, nxt, filed, filed_failed, stale_warn, hol_note)
     print(text)
     send(text)
 

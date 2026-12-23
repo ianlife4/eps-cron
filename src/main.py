@@ -371,7 +371,9 @@ def run_daily(force_all: bool = False, scope: str = 'twse_tpex',
     monthly_data = []
     if not no_revenue:
         print('[4c] 抓月營收 + 算 YoY...')
-        rev_start = (datetime.now().replace(month=1, day=1).year - 1)
+        # 往前抓兩年：1 月時最新營收月仍是去年 11/12 月，算 YoY／累計年增要「前年」整年資料
+        # （只抓去年 1/1 起，1 月會空白或累計年增率爆量，2026-12 Duet 回報）
+        rev_start = datetime.now().year - 2
         rev_start_date = f'{rev_start}-01-01'
         rev_raw = fetch_batch_monthly(target_ids, rev_start_date, end_date,
                                       throttle_sec=throttle, progress=True)

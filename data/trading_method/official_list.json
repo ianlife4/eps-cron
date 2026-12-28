@@ -218,15 +218,6 @@
    "suspended": false,
    "freq": ""
   },
-  "6870": {
-   "name": "騰雲",
-   "market": "上櫃",
-   "altered": false,
-   "periodic": false,
-   "managed": false,
-   "suspended": true,
-   "freq": ""
-  },
   "8084": {
    "name": "巨虹",
    "market": "上櫃",
@@ -273,6 +264,6 @@
    "freq": ""
   }
  },
- "fetched_at": "2026-12-25T12:17:49",
- "date": "2026-12-25"
+ "fetched_at": "2026-12-28T12:17:09",
+ "date": "2026-12-28"
 }

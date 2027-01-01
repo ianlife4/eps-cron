@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """法說/財報 中午提醒（加料版）— @Ianke_eps_daily_bot
-- 事件: aurora research-map/events.json (外資研究地圖每日 19:30 更新)
+- 事件: 觸發時由 Cloudflare Worker (eps-cron-trigger) 從私人 KV 帶進 client_payload (2027-01-01 起不再讀公開檔)
+  ⚠ 這個 repo 與 Actions log 都是公開的: 場次、訊息內容一律不能 print, 只印筆數
 - 財報過沒過: TWSE/TPEX OpenAPI 季度損益表 — 已申報本季 = ✅, 未申報 = 🔴 置頂
   (OpenAPI 抓失敗 → 該公司標 🟡「財報狀態查不到」, 不能當成未公布)
 - 每檔附: 覆蓋外資、上次報告 + 判讀（已反應/尚無反應→可能補報告）
@@ -12,7 +13,6 @@
 import json, os, re, sys, time, urllib.request, urllib.parse, urllib.error, datetime
 from html import escape
 
-EVENTS_URL = "https://raw.githubusercontent.com/ianlife4/aurora/main/research-map/events.json"
 RETRY_COUNT = 3
 RETRY_BASE_SLEEP = 3  # seconds; 3, 6
 
@@ -321,6 +321,28 @@ def build_message(td, tm, today, nxt, filed, filed_failed, stale_warn=None, hol_
     lines.append("<i>🔴 場次 82% 目標價調整當天發；✅ 但尚無反應的場次可等補報告</i>")
     return "\n".join(lines)
 
+def load_events():
+    """從 repository_dispatch 的 client_payload 拿場次。回 (data, 錯誤說明或 None)。
+    拿不到 ≠ 沒場次: 一定要回錯誤, 讓 main 推警報。"""
+    try:
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as fh:
+            p = json.load(fh).get("client_payload") or {}
+    except (KeyError, OSError, ValueError, AttributeError) as e:
+        return {}, f"讀不到觸發資料（{type(e).__name__}）"
+    if not isinstance(p, dict) or not isinstance(p.get("events"), list):
+        why = p.get("error") if isinstance(p, dict) else ""
+        return {}, str(why or "觸發時沒有帶場次")
+    return {"generated": p.get("generated"), "officialEvents": p["events"]}, None
+
+def missing_alert(why):
+    return "\n".join([
+        f"<b>[警報] 法說提醒：今天拿不到場次（{h(why)}）</b>",
+        "",
+        f"要做什麼：{h(STALE_TODO)}",
+        "可能原因：場次沒有存進雲端，或 Cloudflare 觸發程式讀不到",
+        "影響：今天的法說提醒沒有內容，請直接看法說行事曆",
+    ])
+
 # ---------- 主流程 ----------
 def main():
     now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
@@ -330,7 +352,11 @@ def main():
     if hol_note:
         print(f"warn: {hol_note}", file=sys.stderr)
 
-    data = fetch_json(EVENTS_URL)
+    data, err = load_events()
+    if err:
+        print(f"no events payload: {err}", file=sys.stderr)
+        send(missing_alert(err))
+        return
     evs = data.get("officialEvents", [])
     stale_warn = stale_warning(data, today)
 
@@ -347,7 +373,7 @@ def main():
     print(f"filed companies: {len(filed)}" + (f" (失敗來源: {', '.join(filed_failed)})" if filed_failed else ""))
 
     text = build_message(td, tm, today, nxt, filed, filed_failed, stale_warn, hol_note)
-    print(text)
+    print(f"today {len(td)}, next {len(tm)}")   # 公開 log: 只印筆數
     send(text)
 
 if __name__ == "__main__":

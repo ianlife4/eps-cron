@@ -1,7 +1,7 @@
 name: conference-reminder
 
 # 法說/財報中午提醒 — 由本機 12:00 排程 repository_dispatch 觸發 (準時,不吃 GHA schedule 排隊)
-# 資料: aurora/research-map/events.json (外資研究地圖每日 19:30 更新)
+# 資料: 觸發時帶在 client_payload (Cloudflare Worker 從私人 KV 讀;手動 workflow_dispatch 不帶 → 只會推「拿不到場次」)
 on:
   repository_dispatch:
     types: [conference-reminder]
